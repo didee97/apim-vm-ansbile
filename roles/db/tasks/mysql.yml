@@ -33,7 +33,10 @@
 - name: Create DB user with privileges on both databases
   ansible.mysql.mysql_user:
     name: "{{ db_user }}"
-    password: "{{ db_password }}"
+    # MySQL 8.4 disables mysql_native_password by default.
+    plugin: caching_sha2_password
+    plugin_auth_string: "{{ db_password }}"
+    salt: "{{ (apim_encryption_key | hash('sha256'))[:20] }}"
     host: "%"
     priv: "{{ apim_db_name }}.*:ALL/{{ shared_db_name }}.*:ALL"
     state: present
