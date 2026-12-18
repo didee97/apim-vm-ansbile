@@ -1,5 +1,5 @@
-# Sourced by deploy.sh and test/lab/lab.sh: makes ansible-core 2.18+ and the
-# required collections available, installing them into <repo>/.venv if needed.
+# Makes ansible-core 2.18+ and the required collections available.
+# The standalone wizard can skip collections; it uses only built-in modules.
 # No sudo, and the system Python is left alone (Ubuntu 24.04 blocks pip --user).
 
 ensure_ansible() {
@@ -28,7 +28,7 @@ sys.exit(0 if m and tuple(map(int, m.groups())) >= (2, 18) else 1)'
     _ansible_ok || { echo "Ansible install failed" >&2; return 1; }
   fi
 
-  if [[ -z "${_ANSIBLE_COLLECTIONS_DONE:-}" ]]; then
+  if [[ "${1:-}" != --skip-collections && -z "${_ANSIBLE_COLLECTIONS_DONE:-}" ]]; then
     echo "==> Checking Ansible collections"
     ansible-galaxy collection install -r "$repo/requirements.yml" >/dev/null
     export _ANSIBLE_COLLECTIONS_DONE=1

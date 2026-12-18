@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 
 # shellcheck source=scripts/ensure-ansible.sh
 source scripts/ensure-ansible.sh
-ensure_ansible >/dev/null
+# Saving the wizard answers uses only built-in modules.
+ensure_ansible --skip-collections
 
 # The Python that runs Ansible has PyYAML (and cryptography for the cert check)
 python=$(ansible --version | sed -n 's/^ *python version = .*(\([^()]*\))$/\1/p')
