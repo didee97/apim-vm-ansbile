@@ -1,0 +1,58 @@
+---
+- name: Configure the Elastic apt repository
+  ansible.builtin.import_role:
+    name: elastic_repo
+
+- name: Install Filebeat
+  ansible.builtin.apt:
+    name: filebeat
+    state: present
+    update_cache: true
+    policy_rc_d: 101
+  register: filebeat_package
+  until: filebeat_package is succeeded
+  retries: 3
+  delay: 10
+
+- name: Copy the Logstash trust certificate to Filebeat
+  ansible.builtin.copy:
+    src: "{{ elk_ca_src }}"
+    dest: /etc/filebeat/wso2-logstash-ca.pem
+    mode: "0644"
+  when: elk_tls | bool and elk_ca_src | length > 0
+  notify: Restart WSO2 Filebeat
+
+- name: Configure the WSO2 Filebeat input and output
+  ansible.builtin.template:
+    src: filebeat.yml.j2
+    dest: /etc/filebeat/wso2-apim.yml
+    owner: root
+    group: root
+    mode: "0600"
+    # Ansible's SSH user owns the temporary source passed to the validator.
+    # The installed file is checked with Filebeat's normal strict permissions.
+    validate: /usr/share/filebeat/bin/filebeat test config --strict.perms=false -c %s
+  notify: Restart WSO2 Filebeat
+
+- name: Install the dedicated WSO2 Filebeat service
+  ansible.builtin.copy:
+    src: wso2-filebeat.service
+    dest: /etc/systemd/system/wso2-filebeat.service
+    mode: "0644"
+  notify: Restart WSO2 Filebeat
+
+- name: Validate the configured Logstash connection
+  ansible.builtin.command: /usr/share/filebeat/bin/filebeat test output -c /etc/filebeat/wso2-apim.yml
+  register: filebeat_output_check
+  changed_when: false
+  retries: 12
+  delay: 5
+  until: filebeat_output_check.rc == 0
+  when: not ansible_check_mode
+
+- name: Enable the WSO2 Filebeat service
+  ansible.builtin.systemd:
+    name: wso2-filebeat
+    state: started
+    daemon_reload: true
+    enabled: true

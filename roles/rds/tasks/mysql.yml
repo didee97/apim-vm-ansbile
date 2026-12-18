@@ -1,0 +1,80 @@
+---
+- name: Create RDS MySQL databases and APIM user
+  module_defaults:
+    ansible.mysql.mysql_db:
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_user: "{{ rds_admin_user }}"
+      login_password: "{{ rds_admin_password }}"
+      ca_cert: "{{ rds_ca_dest }}"
+      check_hostname: true
+      config_file: ''
+    ansible.mysql.mysql_user:
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_user: "{{ rds_admin_user }}"
+      login_password: "{{ rds_admin_password }}"
+      ca_cert: "{{ rds_ca_dest }}"
+      check_hostname: true
+      config_file: ''
+  no_log: true
+  block:
+    - name: Create RDS MySQL databases
+      ansible.mysql.mysql_db:
+        name: "{{ item.name }}"
+        encoding: utf8mb4
+        state: present
+      loop: "{{ rds_databases }}"
+
+    - name: Create the APIM MySQL user and require TLS
+      ansible.mysql.mysql_user:
+        name: "{{ db_user }}"
+        plugin: caching_sha2_password
+        plugin_auth_string: "{{ db_password }}"
+        salt: "{{ (apim_encryption_key | hash('sha256'))[:20] }}"
+        host: "%"
+        priv: "{{ apim_db_name }}.*:ALL/{{ shared_db_name }}.*:ALL"
+        tls_requires:
+          SSL:
+        state: present
+
+- name: Set up WSO2 schemas as the APIM MySQL user
+  module_defaults:
+    ansible.mysql.mysql_query:
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_user: "{{ db_user }}"
+      login_password: "{{ db_password }}"
+      ca_cert: "{{ rds_ca_dest }}"
+      check_hostname: true
+      config_file: ''
+  block:
+    - name: Count existing RDS MySQL tables
+      ansible.mysql.mysql_query:
+        query: SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = %s
+        positional_args: ["{{ item.name }}"]
+      loop: "{{ rds_databases }}"
+      register: rds_table_count
+      changed_when: false
+      no_log: true
+
+    - name: Import WSO2 MySQL scripts into empty databases
+      ansible.builtin.command:
+        argv:
+          - mysql
+          - --no-defaults
+          - --protocol=TCP
+          - "--host={{ db_host }}"
+          - "--port={{ db_port }}"
+          - "--user={{ db_user }}"
+          - --ssl-mode=VERIFY_IDENTITY
+          - "--ssl-ca={{ rds_ca_dest }}"
+          - "--database={{ item.item.name }}"
+          - "--execute=source {{ apim_home }}/dbscripts/{{ item.item.script }}"
+      environment:
+        MYSQL_PWD: "{{ db_password }}"
+      loop: "{{ rds_table_count.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.query_result[0][0].n | int == 0
+      changed_when: true

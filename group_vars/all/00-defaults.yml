@@ -43,7 +43,12 @@ apim_start_timeout: 600
 ############################################
 # db_type (postgres | mysql | mssql) is chosen in configure.yml
 db_user: wso2carbon
-db_host: "{{ hostvars[groups['db'][0]].private_ip }}"
+db_mode: vm
+db_host: "{{ rds_host if db_mode == 'rds' else hostvars[groups['db'][0]].private_ip }}"
+db_port: "{{ rds_port if db_mode == 'rds' else db.port }}"
+rds_ca_dest: "{{ apim_base_dir }}/rds-ca.pem"
+rds_ca_pem: "{{ lookup('ansible.builtin.file', rds_ca_src) }}"
+rds_mysql_truststore: "{{ apim_base_dir }}/rds-{{ rds_ca_pem | hash('sha256') }}.jks"
 
 # Per-engine settings. SQL paths are relative to <APIM_HOME>/dbscripts and
 # are taken from the APIM zip itself, so they always match apim_version.
@@ -92,6 +97,9 @@ mssql_release: "2022"
 # Nginx / SSL
 ############################################
 ssl_dir: /etc/nginx/ssl
+lb_mode: nginx
+apim_lb_trust_needed: "{{ lb_mode == 'nginx' or (alb_ca_src | default('') | length > 0) }}"
+apim_lb_trust_src: "{{ ssl_cert_src if lb_mode == 'nginx' else alb_ca_src }}"
 # Where self-signed certs are generated on the controller
 ssl_local_dir: "{{ playbook_dir }}/files/ssl"
 ssl_selfsigned_days: 825
@@ -105,6 +113,13 @@ ssl_key_src: "{{ ssl_local_dir }}/apim.key"
 # fluent_bit_install, apim_env and opensearch_* are asked in configure.yml
 apim_env: uat
 fluent_bit_install: false
+analytics_backend: "{{ 'opensearch' if fluent_bit_install | bool else 'off' }}"
+elk_mode: existing
+elk_port: 5044
+elk_tls: true
+elk_local_tls_dir: "{{ playbook_dir }}/files/ssl/elk"
+elk_ca_src: "{{ elk_local_tls_dir ~ '/logstash.crt' if elk_mode == 'vm' else '' }}"
+elastic_major_version: "8"
 opensearch_port: 9200
 opensearch_user: admin
 opensearch_tls_verify: false

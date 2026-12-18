@@ -1,0 +1,6 @@
+---
+- name: Restart WSO2 Filebeat
+  ansible.builtin.systemd:
+    name: wso2-filebeat
+    state: restarted
+    daemon_reload: true

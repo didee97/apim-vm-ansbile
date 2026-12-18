@@ -1,0 +1,38 @@
+# {{ ansible_managed }}
+input {
+  beats {
+    port => {{ elk_port }}
+    ssl_enabled => true
+    ssl_certificate => "/etc/logstash/wso2-logstash.crt"
+    ssl_key => "/etc/logstash/wso2-logstash.key"
+  }
+}
+filter {
+  grok {
+    match => { "message" => "apimMetrics:\s*%{DATA:apimMetrics}\s*,[^:]*:\s*%{GREEDYDATA:[@metadata][properties]}" }
+  }
+  json {
+    source => "[@metadata][properties]"
+  }
+  if "_grokparsefailure" in [tags] or "_jsonparsefailure" in [tags] {
+    drop {}
+  }
+  if [apimMetrics] == "apim:response" {
+    mutate { add_field => { "[@metadata][index]" => "apim_event_response" } }
+  } else if [apimMetrics] == "apim:faulty" {
+    mutate { add_field => { "[@metadata][index]" => "apim_event_faulty" } }
+  } else {
+    drop {}
+  }
+}
+output {
+  elasticsearch {
+    hosts => ["http://127.0.0.1:9200"]
+    user => "wso2_logstash"
+    password => {{ elk_writer_password | to_json }}
+    index => "%{[@metadata][index]}"
+    manage_template => false
+    ilm_enabled => false
+    data_stream => false
+  }
+}

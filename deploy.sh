@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command deploy of WSO2 APIM HA (4 VMs).
+# One-command deploy of WSO2 APIM HA.
 #
 #   ./deploy.sh                 first run asks questions, then deploys
 #   ./deploy.sh --reconfigure   ask the questions again, then deploy

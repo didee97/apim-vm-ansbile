@@ -8,24 +8,25 @@
     mode: "0600"
   register: apim_config_cfg_1
 
-- name: Copy load balancer certificate ({{ ssl_mode }})
+- name: Copy the load balancer trust certificate
   ansible.builtin.copy:
-    src: "{{ ssl_cert_src }}"
+    src: "{{ apim_lb_trust_src }}"
     dest: "{{ apim_home }}/repository/resources/security/apim-lb.crt"
     owner: "{{ apim_user }}"
     group: "{{ apim_user }}"
     mode: "0644"
+  when: apim_lb_trust_needed | bool
 
 # Nodes call the control-plane / gateway domains through Nginx, so they
 # must trust its certificate.
-- name: Import load balancer certificate into client-truststore
+- name: Manage the load balancer certificate in the client truststore
   community.general.java_cert:
-    cert_path: "{{ apim_home }}/repository/resources/security/apim-lb.crt"
+    cert_path: "{{ apim_home ~ '/repository/resources/security/apim-lb.crt' if apim_lb_trust_needed | bool else omit }}"
     keystore_path: "{{ apim_home }}/repository/resources/security/client-truststore.jks"
     keystore_pass: wso2carbon
     cert_alias: apim-lb
     executable: "{{ java_home }}/bin/keytool"
-    state: present
+    state: "{{ 'present' if apim_lb_trust_needed | bool else 'absent' }}"
   register: apim_config_cfg_2
 
 - name: Install systemd unit

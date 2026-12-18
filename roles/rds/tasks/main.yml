@@ -1,0 +1,38 @@
+---
+- name: Install RDS client tools and Python database adapter on the bootstrap node
+  ansible.builtin.apt:
+    name: "{{ ['postgresql-client', 'python3-psycopg2'] if db_type == 'postgres' else ['mysql-client', 'python3-pymysql'] }}"
+    state: present
+  when: inventory_hostname == groups['apim'][0]
+
+- name: Copy the RDS CA bundle to each APIM node
+  ansible.builtin.copy:
+    src: "{{ rds_ca_src }}"
+    dest: "{{ rds_ca_dest }}"
+    mode: "0644"
+
+- name: Build the MySQL JDBC truststore
+  community.general.java_cert:
+    cert_content: "{{ item }}"
+    cert_alias: "rds-{{ item | hash('sha256') }}"
+    keystore_path: "{{ rds_mysql_truststore }}"
+    keystore_type: JKS
+    keystore_create: true
+    keystore_pass: changeit
+    executable: "{{ java_home }}/bin/keytool"
+    owner: "{{ apim_user }}"
+    group: "{{ apim_user }}"
+    mode: "0644"
+    state: present
+  loop: "{{ rds_ca_pem | regex_findall('(?s)-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----') }}"
+  loop_control:
+    label: "{{ item | hash('sha256') }}"
+  when: db_type == 'mysql'
+
+- name: Bootstrap the selected RDS engine
+  ansible.builtin.include_tasks: "{{ db_type }}.yml"
+  when: inventory_hostname == groups['apim'][0] and not ansible_check_mode
+  vars:
+    rds_databases:
+      - { name: "{{ apim_db_name }}", script: "{{ db.apim_sql }}" }
+      - { name: "{{ shared_db_name }}", script: "{{ db.shared_sql }}" }

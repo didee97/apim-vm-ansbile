@@ -31,5 +31,5 @@
       - "Admin     : https://{{ cp_domain }}/admin"
       - "Carbon    : https://{{ cp_domain }}/carbon"
       - "Gateway   : https://{{ gw_domain }}"
-      - "Add to your DNS or /etc/hosts:  {{ gateway_ip }} {{ cp_domain }} {{ gw_domain }}"
+      - "{{ 'Add to your DNS or /etc/hosts: ' ~ gateway_ip ~ ' ' ~ cp_domain ~ ' ' ~ gw_domain if lb_mode == 'nginx' else 'Point both domains to the AWS ALB using DNS.' }}"
   when: inventory_hostname == ansible_play_hosts_all[-1]

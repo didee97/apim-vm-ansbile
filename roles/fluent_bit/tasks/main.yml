@@ -31,6 +31,10 @@
     name: fluent-bit
     state: present
     update_cache: true
+  register: fluent_bit_package
+  until: fluent_bit_package is succeeded
+  retries: 3
+  delay: 10
 
 - name: Create Fluent Bit state directory
   ansible.builtin.file:

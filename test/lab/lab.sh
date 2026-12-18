@@ -40,7 +40,7 @@ OS_PASSWORD=$LAB_OS_PASSWORD
 # IPs inside the lab network; this machine uses the 127.0.0.1 ports instead
 declare -A IP=([db]=172.30.0.10 [lb]=172.30.0.11 [apim1]=172.30.0.12 [apim2]=172.30.0.13 [opensearch]=172.30.0.20)
 declare -A SSH_PORT=([db]=2210 [lb]=2211 [apim1]=2212 [apim2]=2213)
-HTTPS_PORT=443   # lb publishes 443 on 127.0.0.1; *.localhost resolves here without /etc/hosts
+HTTPS_PORT=${LAB_HTTPS_PORT:-443}
 SSH_OPTS=(-i "$LAB/.ssh/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 # shellcheck source=../../scripts/ensure-ansible.sh
 source "$REPO/scripts/ensure-ansible.sh"
@@ -88,6 +88,10 @@ INI
   # Same keys configure.yml writes; passed with -e so they win over any real config
   cat > "$GEN/vars.yml" <<YML
 db_type: $db
+db_mode: vm
+lb_mode: nginx
+healthcheck_https_port: $HTTPS_PORT
+apim_distribution: opensource
 cp_domain: am.apim.localhost
 gw_domain: api.apim.localhost
 gateway_ip: ${IP[lb]}
@@ -101,6 +105,7 @@ mssql_accept_eula: true
 mssql_sa_password: $LAB_SA_PASSWORD
 apim_env: lab
 fluent_bit_install: $fb
+analytics_backend: "$([[ $fb == true ]] && echo opensearch || echo off)"
 opensearch_host: ${IP[opensearch]}
 opensearch_password: $OS_PASSWORD
 opensearch_tls_verify: false

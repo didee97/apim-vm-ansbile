@@ -14,6 +14,7 @@
   hosts: localhost
   connection: local
   gather_facts: false
+  any_errors_fatal: true
   tags: [preflight, ssl]
 
   tasks:
@@ -23,16 +24,52 @@
         that:
           - db_type is defined
           - cp_domain is defined
-          - groups['db'] | default([]) | length == 1
-          - groups['lb'] | default([]) | length == 1
+          - db_mode in ['vm', 'rds']
+          - lb_mode in ['nginx', 'aws_alb']
+          - groups['db'] | default([]) | length == (1 if db_mode == 'vm' else 0)
+          - groups['lb'] | default([]) | length == (1 if lb_mode == 'nginx' else 0)
           - groups['apim'] | default([]) | length == 2
-        fail_msg: "No configuration found. Run: ansible-playbook configure.yml (or ./deploy.sh)"
+          - analytics_backend in ['off', 'opensearch', 'elk']
+          - analytics_backend != 'elk' or elk_mode in ['existing', 'vm']
+          - groups['elk'] | default([]) | length == (1 if analytics_backend == 'elk' and elk_mode == 'vm' else 0)
+        fail_msg: "Inventory does not match the selected load balancer and database modes. Run ./configure.sh."
 
     - name: Check DB type
       ansible.builtin.assert:
         quiet: true
         that: db_type in db_profiles
         fail_msg: "db_type must be one of {{ db_profiles.keys() | list }}"
+
+    - name: Check RDS settings
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - db_type in ['postgres', 'mysql']
+          - rds_host | length > 0
+          - rds_port | int >= 1 and rds_port | int <= 65535
+          - rds_admin_user | length > 0 and rds_admin_user != db_user
+          - rds_admin_password | length > 0
+          - rds_ca_src is file
+          - "'-----BEGIN CERTIFICATE-----' in lookup('ansible.builtin.file', rds_ca_src)"
+        fail_msg: "RDS needs a writer endpoint, port, separate bootstrap credentials, and an RDS CA bundle in PEM format."
+      when: db_mode == 'rds'
+
+    - name: Check optional ALB CA certificate exists
+      ansible.builtin.assert:
+        quiet: true
+        that: alb_ca_src is file
+      when: lb_mode == 'aws_alb' and apim_lb_trust_needed | bool
+
+    - name: Validate the Logstash endpoint and trust configuration
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - elk_host | default('') | length > 0
+          - elk_port | int >= 1 and elk_port | int <= 65535
+          - elk_mode != 'vm' or elk_tls | bool
+          - elk_mode != 'existing' or not (elk_tls | bool and elk_ca_src | length > 0) or elk_ca_src is file
+        fail_msg: "Check the Logstash host, Beats port, and any supplied TLS CA file."
+      when: analytics_backend == 'elk'
 
     - name: Check the licensed APIM zip is on this PC
       ansible.builtin.assert:
@@ -49,7 +86,7 @@
       ansible.builtin.assert:
         quiet: true
         that: mssql_accept_eula | default(false) | bool
-        fail_msg: "SQL Server needs its licence terms accepted (run ./configure.sh, step 3)"
+        fail_msg: "SQL Server needs its licence terms accepted (run ./configure.sh, step 4)"
       when: db_type == 'mssql'
 
     # The key and certificate are files on this PC, not the VMs, so they are
@@ -70,9 +107,10 @@
         state: directory
         mode: "0700"
       check_mode: false
+      when: lb_mode == 'nginx'
 
     - name: Generate self-signed certificate
-      when: ssl_mode == 'selfsigned'
+      when: lb_mode == 'nginx' and ssl_mode == 'selfsigned'
       check_mode: false
       block:
         - name: Generate private key
@@ -104,13 +142,16 @@
       community.crypto.x509_certificate_info:
         path: "{{ ssl_cert_src }}"
       register: cert_info
+      when: lb_mode == 'nginx'
 
     - name: Read private key
       community.crypto.openssl_privatekey_info:
         path: "{{ ssl_key_src }}"
       register: key_info
+      when: lb_mode == 'nginx'
 
     - name: Check certificate matches key and covers both domains
+      when: lb_mode == 'nginx'
       ansible.builtin.assert:
         quiet: true
         that:
@@ -169,7 +210,7 @@
 # COMMON (all VMs)
 ############################################
 - name: Common setup
-  hosts: db:lb:apim
+  hosts: db:lb:apim:elk
   become: true
   roles:
     - role: common
@@ -197,6 +238,20 @@
     - role: db
       when: not (hostvars['localhost'].dry_run_stop | default(false))
 
+- name: Configure connections and initialize Amazon RDS
+  hosts: apim
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [db]
+  tasks:
+    - name: Set up the RDS databases and TLS trust
+      ansible.builtin.include_role:
+        name: rds
+        apply:
+          tags: [db]
+      when: db_mode == 'rds' and not (hostvars['localhost'].dry_run_stop | default(false))
+
 ############################################
 # NGINX LOAD BALANCER
 ############################################
@@ -219,8 +274,30 @@
   roles:
     - role: fluent_bit
       when:
-        - fluent_bit_install | bool
+        - analytics_backend == 'opensearch'
         - not (hostvars['localhost'].dry_run_stop | default(false))
+
+- name: Set up single-node ELK
+  hosts: elk
+  become: true
+  any_errors_fatal: true
+  tags: [elk]
+  roles:
+    - role: elk
+      when:
+        - analytics_backend == 'elk' and elk_mode == 'vm'
+        - not (hostvars['localhost'].dry_run_stop | default(false))
+        - not ansible_check_mode
+
+- name: Set up Filebeat and select the analytics shipper
+  hosts: apim
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [elk, fluent_bit]
+  roles:
+    - role: filebeat
+      when: not (hostvars['localhost'].dry_run_stop | default(false))
 
 ############################################
 # WSO2 APIM CONFIGURE + START
@@ -237,6 +314,7 @@
   hosts: apim
   become: true
   serial: 1
+  any_errors_fatal: true
   gather_facts: false
   tags: [apim_config, apim_start]
   tasks:

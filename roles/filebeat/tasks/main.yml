@@ -1,0 +1,28 @@
+---
+- name: Check whether this playbook configured Filebeat
+  ansible.builtin.stat:
+    path: /etc/systemd/system/wso2-filebeat.service
+  register: apim_filebeat_service
+
+- name: Stop the WSO2 Filebeat service when ELK is deselected
+  ansible.builtin.systemd:
+    name: wso2-filebeat
+    state: stopped
+    enabled: false
+  when: analytics_backend != 'elk' and apim_filebeat_service.stat.exists
+
+- name: Check whether this playbook configured Fluent Bit
+  ansible.builtin.stat:
+    path: /etc/fluent-bit/apim-parsers.conf
+  register: apim_fluent_bit_config
+
+- name: Stop the WSO2 Fluent Bit service when OpenSearch is deselected
+  ansible.builtin.systemd:
+    name: fluent-bit
+    state: stopped
+    enabled: false
+  when: analytics_backend != 'opensearch' and apim_fluent_bit_config.stat.exists
+
+- name: Configure Filebeat for ELK
+  ansible.builtin.include_tasks: install.yml
+  when: analytics_backend == 'elk' and (not ansible_check_mode or apim_filebeat_service.stat.exists)

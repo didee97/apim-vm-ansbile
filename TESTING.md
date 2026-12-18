@@ -12,6 +12,19 @@ first use.
 Only one lab command can run at a time. Two runs at once break each other,
 because they share the same containers.
 
+If ports 80 or 443 are already in use, set `LAB_HTTP_PORT` and `LAB_HTTPS_PORT`
+for every lab command, for example:
+
+```bash
+LAB_HTTP_PORT=18080 LAB_HTTPS_PORT=18443 test/lab/lab.sh test
+```
+
+The Docker lab runs the Nginx and database-VM layout. To verify managed services
+on AWS, deploy against your ALB or RDS instance and run `./deploy.sh --healthcheck`.
+For ALB, also check that both target groups have two healthy targets and publish
+and call a sample API through the gateway. For RDS, confirm the schemas were
+created on the selected RDS endpoint and that the Admin REST API can read them.
+
 ---
 
 ## A. Test on this PC (no VMs needed)

@@ -69,12 +69,17 @@
       - name: "reaches other node(s) {{ other_ips | join(', ') }} on 9611 and 5672"
         cmd: for ip in {{ other_ips | join(' ') }}; do for p in 9611 5672; do timeout 5 bash -c "</dev/tcp/$ip/$p" || exit 1; done; done
         hint: other node down (see its checks) or firewall; allow 9611, 9711, 5672 both ways
-      - name: "reaches the database {{ db_host }}:{{ db.port }}"
-        cmd: timeout 5 bash -c '</dev/tcp/{{ db_host }}/{{ db.port }}'
-        hint: "firewall on the DB VM; allow port {{ db.port }} from the APIM nodes"
-      - name: "{{ cp_domain }} and {{ gw_domain }} resolve to the gateway IP {{ gateway_ip }}"
-        cmd: for d in {{ cp_domain }} {{ gw_domain }}; do getent ahostsv4 $d | head -1 | grep -q '^{{ gateway_ip }} ' || exit 1; done
-        hint: /etc/hosts entry missing; re-run site.yml
+      - name: "reaches the database {{ db_host }}:{{ db_port }}"
+        cmd: timeout 5 bash -c '</dev/tcp/{{ db_host }}/{{ db_port }}'
+        hint: "Allow database port {{ db_port }} from both APIM nodes in the firewall or security group."
+      - name: "{{ cp_domain }} and {{ gw_domain }} resolve from this APIM node"
+        cmd: >-
+          {% if lb_mode == 'nginx' %}
+          for d in {{ cp_domain }} {{ gw_domain }}; do getent ahostsv4 "$d" | awk '{print $1}' | grep -qxF {{ gateway_ip | quote }} || exit 1; done
+          {% else %}
+          getent ahostsv4 {{ cp_domain | quote }} >/dev/null && getent ahostsv4 {{ gw_domain | quote }} >/dev/null
+          {% endif %}
+        hint: "Check DNS (AWS ALB) or the managed /etc/hosts entry (Nginx)."
       - name: "[encryption] key matches files/apim-encryption.key (same on all nodes)"
         cmd: grep -A1 '^\[encryption\]' {{ toml }} | grep -qF '{{ apim_encryption_key }}'
         hint: re-run site.yml --tags apim_config
@@ -82,14 +87,22 @@
       - name: fluent-bit service is running
         cmd: systemctl is-active --quiet fluent-bit
         hint: sudo journalctl -u fluent-bit -n 50
-        skip: "{{ not fluent_bit_install | bool }}"
+        skip: "{{ analytics_backend != 'opensearch' }}"
       - name: "fluent-bit can log in to OpenSearch {{ opensearch_host | default('') }}:{{ opensearch_port }}"
         cmd: >-
           test "$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -u '{{ opensearch_user }}:{{ opensearch_password | default('') }}'
           https://{{ opensearch_host | default('') }}:{{ opensearch_port }})" = 200
         hint: "401 = wrong password; timeout = firewall on the OpenSearch VM (port {{ opensearch_port }})"
         secret: true
-        skip: "{{ not fluent_bit_install | bool }}"
+        skip: "{{ analytics_backend != 'opensearch' }}"
+      - name: WSO2 Filebeat service is running
+        cmd: systemctl is-active --quiet wso2-filebeat
+        hint: sudo journalctl -u wso2-filebeat -n 50
+        skip: "{{ analytics_backend != 'elk' }}"
+      - name: Filebeat can connect to the configured Logstash Beats listener
+        cmd: /usr/share/filebeat/bin/filebeat test output -c /etc/filebeat/wso2-apim.yml
+        hint: Check the Logstash listener port, network access and TLS trust.
+        skip: "{{ analytics_backend != 'elk' }}"
   tasks:
     - name: Run checks
       ansible.builtin.include_tasks: tasks/run-checks.yml
@@ -130,6 +143,28 @@
       ansible.builtin.include_tasks: tasks/run-checks.yml
 
 ############################################
+# MANAGED ELK VM
+############################################
+- name: Health check - managed ELK
+  hosts: elk
+  become: true
+  gather_facts: false
+  vars:
+    checks:
+      - name: Elasticsearch, Logstash and Kibana are running
+        cmd: systemctl is-active --quiet elasticsearch && systemctl is-active --quiet logstash && systemctl is-active --quiet kibana
+      - name: Elasticsearch accepts the Logstash writer credentials
+        cmd: >-
+          curl -fsS -m 10 -u {{ ('wso2_logstash:' ~ elk_writer_password) | quote }}
+          http://127.0.0.1:9200/_security/_authenticate
+        secret: true
+      - name: Kibana responds on its local listener
+        cmd: curl -fsS -m 10 http://127.0.0.1:5601/api/status
+  tasks:
+    - name: Run checks
+      ansible.builtin.include_tasks: tasks/run-checks.yml
+
+############################################
 # FROM THIS MACHINE (like a user's browser)
 ############################################
 - name: Health check - from this machine
@@ -137,17 +172,33 @@
   connection: local
   gather_facts: false
   vars:
-    from_here: curl -sk -m 15 -o /dev/null -w '%{http_code}'
-    dns_hint: "this machine can't reach it: add DNS, or '{{ gateway_ip }} {{ cp_domain }} {{ gw_domain }}' to /etc/hosts"
+    tls_options: "{{ '-k' if lb_mode == 'nginx' else ('--cacert ' ~ (alb_ca_src | quote) if alb_ca_src | default('') else '') }}"
+    from_here: curl -s {{ tls_options }} -m 15 -o /dev/null -w '%{http_code}'
+    public_port: "{{ healthcheck_https_port | default(443) }}"
+    admin_api: "/api/am/admin/v4/throttling/policies/application"
+    dns_hint: >-
+      {% if lb_mode == 'nginx' %}Add DNS, or '{{ gateway_ip }} {{ cp_domain }} {{ gw_domain }}' to /etc/hosts.
+      {% else %}Check both DNS records, the ALB listener rules, and the health of both target groups.{% endif %}
     checks:
       - name: "{{ cp_domain }} resolves on this machine"
         cmd: getent hosts {{ cp_domain }}
         hint: "{{ dns_hint }}"
       - name: "https://{{ cp_domain }}/publisher opens from this machine"
-        cmd: "[[ $({{ from_here }} https://{{ cp_domain }}/publisher/) =~ ^(200|302)$ ]]"
+        cmd: "[[ $({{ from_here }} https://{{ cp_domain }}:{{ public_port }}/publisher/) =~ ^(200|302)$ ]]"
         hint: "{{ dns_hint }}"
+      - name: Developer Portal works through the AWS ALB
+        cmd: "[[ $({{ from_here }} https://{{ cp_domain }}:{{ public_port }}/devportal/) =~ ^(200|302)$ ]]"
+        hint: "{{ dns_hint }}"
+        skip: "{{ lb_mode != 'aws_alb' }}"
+      - name: Admin REST API login through the AWS ALB (proves APIM can use its database)
+        cmd: >-
+          curl -sf {{ tls_options }} -m 15 -u {{ (apim_admin_user ~ ':' ~ apim_admin_password) | quote }}
+          https://{{ cp_domain }}:{{ public_port }}{{ admin_api }} | grep -q Unlimited
+        secret: true
+        hint: "Check the admin password, target health and APIM's database connection."
+        skip: "{{ lb_mode != 'aws_alb' }}"
       - name: "https://{{ gw_domain }} gateway answers from this machine"
-        cmd: "[[ $({{ from_here }} https://{{ gw_domain }}/) =~ ^[2-4][0-9][0-9]$ ]]"
+        cmd: "[[ $({{ from_here }} https://{{ gw_domain }}:{{ public_port }}/) =~ ^[2-4][0-9][0-9]$ ]]"
         hint: "{{ dns_hint }}"
   tasks:
     - name: Run checks
@@ -161,7 +212,7 @@
   connection: local
   gather_facts: false
   vars:
-    checked: "{{ (groups['db'] + groups['lb'] + groups['apim'] + ['localhost']) | select('in', hostvars) | list }}"
+    checked: "{{ ((groups['db'] | default([])) + (groups['lb'] | default([])) + (groups['elk'] | default([])) + groups['apim'] + ['localhost']) | select('in', hostvars) | list }}"
     problems: >-
       {{ dict(checked | zip(checked | map('extract', hostvars, 'hc_failed') | map('default', ['not checked (host unreachable?)'])))
          | dict2items | rejectattr('value', 'equalto', []) | items2dict }}

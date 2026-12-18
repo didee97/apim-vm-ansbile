@@ -1,0 +1,12 @@
+[Unit]
+Description=WSO2 API Manager analytics shipper (Filebeat)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/share/filebeat/bin/filebeat -e -c /etc/filebeat/wso2-apim.yml --path.data /var/lib/wso2-filebeat
+StateDirectory=wso2-filebeat
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

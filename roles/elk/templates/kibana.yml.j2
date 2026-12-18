@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+server.host: "127.0.0.1"
+elasticsearch.hosts: ["http://127.0.0.1:9200"]
+elasticsearch.username: "kibana_system"
+elasticsearch.password: {{ elk_kibana_password | to_json }}

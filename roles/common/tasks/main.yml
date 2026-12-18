@@ -41,4 +41,12 @@
     line: "{{ gateway_ip }} {{ cp_domain }} {{ gw_domain }}"
     state: present
     unsafe_writes: true   # /etc/hosts is a bind mount in containers (test lab)
-  when: inventory_hostname in groups['apim']
+  when: inventory_hostname in groups['apim'] and lb_mode == 'nginx'
+
+- name: Remove old managed domain mappings when using AWS ALB
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^\s*[0-9.]+\s+{{ cp_domain | regex_escape }}\s+{{ gw_domain | regex_escape }}\s*$'
+    state: absent
+    unsafe_writes: true
+  when: inventory_hostname in groups['apim'] and lb_mode == 'aws_alb'

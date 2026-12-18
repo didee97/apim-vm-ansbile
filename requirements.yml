@@ -3,4 +3,5 @@ collections:
   - name: community.general
   - name: ansible.mysql
   - name: community.postgresql
+    version: ">=5.0.0"
   - name: community.crypto

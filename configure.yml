@@ -5,7 +5,7 @@
 # Don't run this directly: ./configure.sh asks the questions step by step
 # (scripts/configure.py) and passes the answers here. This playbook checks
 # them again and writes:
-#   inventory/hosts.ini             - the 4 VMs
+#   inventory/hosts.ini             - managed VMs
 #   group_vars/all/10-config.yml    - DB type, domains, SSL choice ...
 #   group_vars/all/20-secrets.yml   - passwords (mode 0600, git-ignored)
 #   .deploy.env                     - whether deploy.sh asks SSH / sudo passwords
@@ -32,6 +32,7 @@
         secrets: "{{ answer_secrets }}"
         cfg_mssql_pid: "{{ answers.mssql_pid | default('Developer') }}"
         cfg_mssql_eula: "{{ answers.mssql_accept_eula | default(false) | bool }}"
+        cfg_analytics_backend: "{{ answers.analytics_backend | default('opensearch' if answers.fluent_bit_install | default(false) | bool else 'off') }}"
       no_log: true
 
     - name: Validate answers
@@ -41,23 +42,33 @@
           - cfg.db_type in ['postgres', 'mysql', 'mssql']
           - cfg.apim_distribution | default('opensource') in ['opensource', 'licensed']
           - cfg.apim_distribution | default('opensource') == 'opensource' or (cfg.apim_zip_src | default('') is file)
-          - cfg.db_ip is match(ip_regex)
-          - cfg.lb_ip is match(ip_regex)
+          - cfg.db_mode in ['vm', 'rds']
+          - cfg.lb_mode in ['nginx', 'aws_alb']
+          - cfg.db_mode != 'vm' or cfg.db_ip is match(ip_regex)
+          - cfg.db_mode != 'rds' or (cfg.db_type in ['postgres', 'mysql'] and cfg.rds_host is match(domain_regex) and cfg.rds_port | int >= 1 and cfg.rds_port | int <= 65535 and cfg.rds_ca_src is file and cfg.rds_admin_user != db_user and secrets.rds_admin_password | length > 0)
+          - cfg.lb_mode != 'nginx' or cfg.lb_ip is match(ip_regex)
           - cfg.node1_ip is match(ip_regex)
           - cfg.node2_ip is match(ip_regex)
-          - cfg.gateway_ip is match(ip_regex)
+          - cfg.lb_mode != 'nginx' or cfg.gateway_ip is match(ip_regex)
           - cfg.node1_ip != cfg.node2_ip
           - cfg.cp_domain is match(domain_regex)
           - cfg.gw_domain is match(domain_regex)
           - cfg.cp_domain != cfg.gw_domain
-          - cfg.ssl_mode in ['selfsigned', 'existing']
-          - cfg.ssl_mode == 'selfsigned' or (cfg.ssl_cert_src is file and cfg.ssl_key_src is file)
+          - cfg.lb_mode != 'nginx' or cfg.ssl_mode in ['selfsigned', 'existing']
+          - cfg.lb_mode != 'nginx' or cfg.ssl_mode == 'selfsigned' or (cfg.ssl_cert_src is file and cfg.ssl_key_src is file)
+          - cfg.lb_mode != 'aws_alb' or not (cfg.alb_ca_src | default('')) or cfg.alb_ca_src is file
           - cfg.db_type != 'mssql' or cfg_mssql_eula
           - cfg.db_type != 'mssql' or (secrets.mssql_sa_password | length >= 8)
           - cfg.apim_env is match('^[a-z0-9][a-z0-9_-]*$')
-          - not cfg.fluent_bit_install or (cfg.opensearch_host is match(ip_regex) or cfg.opensearch_host is match(domain_regex))
-          - not cfg.fluent_bit_install or (cfg.opensearch_port | string is match('^[0-9]{1,5}$'))
-          - not cfg.fluent_bit_install or (secrets.opensearch_password | length > 0)
+          - cfg_analytics_backend != 'opensearch' or (cfg.opensearch_host is match(ip_regex) or cfg.opensearch_host is match(domain_regex))
+          - cfg_analytics_backend != 'opensearch' or (cfg.opensearch_port | int >= 1 and cfg.opensearch_port | int <= 65535)
+          - cfg_analytics_backend != 'opensearch' or (secrets.opensearch_password | length > 0)
+          - cfg_analytics_backend in ['off', 'opensearch', 'elk']
+          - cfg_analytics_backend != 'elk' or cfg.elk_mode in ['existing', 'vm']
+          - cfg_analytics_backend != 'elk' or cfg.elk_host is match(ip_regex) or cfg.elk_host is match(domain_regex)
+          - cfg_analytics_backend != 'elk' or (cfg.elk_port | int >= 1 and cfg.elk_port | int <= 65535)
+          - cfg_analytics_backend != 'elk' or not cfg.elk_tls or cfg.elk_mode == 'vm' or not (cfg.elk_ca_src | default('')) or cfg.elk_ca_src is file
+          - cfg_analytics_backend != 'elk' or cfg.elk_mode != 'vm' or managed_elk_valid | bool
         fail_msg: >-
           Invalid answer. Check: db type is postgres/mysql/mssql, all IPs are IPv4, node IPs differ,
           domains are FQDNs and differ, certificate/key files exist on this machine,
@@ -65,6 +76,14 @@
           the environment is lower-case letters/digits/-/_, and for Fluent Bit the
           OpenSearch host is an IP or FQDN, the port is a number and a password is set.
           Got: {{ cfg | to_nice_json }}
+      vars:
+        active_vm_ips: "{{ [cfg.node1_ip, cfg.node2_ip] + ([cfg.db_ip] if cfg.db_mode == 'vm' else []) + ([cfg.lb_ip] if cfg.lb_mode == 'nginx' else []) }}"
+        managed_elk_valid: >-
+          {{ cfg.elk_ip is match(ip_regex) and cfg.elk_tls and cfg.elk_ip not in active_vm_ips
+             and cfg.elk_port | int > 1023 and cfg.elk_port | int not in [5601, 9200, 9300, 9600]
+             and secrets.elk_admin_password | default('') | length >= 6
+             and secrets.elk_kibana_password | default('') | length >= 6
+             and secrets.elk_writer_password | default('') | length >= 6 }}
 
     ########## Write files ##########
     - name: Write inventory
@@ -99,14 +118,12 @@
       ansible.builtin.debug:
         msg:
           - "APIM package  : {{ 'licensed: ' ~ cfg.apim_zip_src if cfg.apim_distribution | default('opensource') == 'licensed' else 'open source (GitHub)' }}"
-          - "Database      : {{ cfg.db_type }} on {{ cfg.db_ip }}"
-          - "Load balancer : nginx on {{ cfg.lb_ip }}"
+          - "Database      : {{ cfg.db_type }} on {{ cfg.db_ip if cfg.db_mode == 'vm' else cfg.rds_host }}"
+          - "Load balancer : {{ 'nginx on ' ~ cfg.lb_ip if cfg.lb_mode == 'nginx' else 'AWS ALB' }}"
           - "APIM nodes    : {{ cfg.node1_ip }}, {{ cfg.node2_ip }} (throttling sync between them)"
           - "Control plane : https://{{ cfg.cp_domain }}/publisher  /devportal  /admin  /carbon"
-          - "Gateway       : https://{{ cfg.gw_domain }}  -> {{ cfg.gateway_ip }}"
-          - "SSL           : {{ cfg.ssl_mode }}{{ ' (' ~ cfg.ssl_cert_src ~ ')' if cfg.ssl_mode == 'existing' else '' }}"
+          - "Gateway       : https://{{ cfg.gw_domain }}"
+          - "TLS           : {{ cfg.ssl_mode if cfg.lb_mode == 'nginx' else 'AWS ALB' }}"
           - "Environment   : {{ cfg.apim_env }}"
-          - >-
-            Fluent Bit    : {{ ('yes -> https://' ~ cfg.opensearch_host ~ ':' ~ cfg.opensearch_port ~ ' as ' ~ cfg.opensearch_user ~ ', env=' ~ cfg.apim_env)
-                               if cfg.fluent_bit_install else 'no' }}
+          - "Analytics     : {{ cfg_analytics_backend }} (env={{ cfg.apim_env }})"
           - "Passwords are in group_vars/all/20-secrets.yml (consider: ansible-vault encrypt group_vars/all/20-secrets.yml)"

@@ -1,0 +1,159 @@
+---
+- name: Configure the Elastic apt repository
+  ansible.builtin.import_role:
+    name: elastic_repo
+
+- name: Install Elasticsearch, Logstash and Kibana
+  ansible.builtin.apt:
+    name: [elasticsearch, logstash, kibana]
+    state: present
+    update_cache: true
+    policy_rc_d: 101
+  register: elk_packages
+  until: elk_packages is succeeded
+  retries: 3
+  delay: 10
+
+- name: Configure private single-node Elasticsearch
+  ansible.builtin.copy:
+    dest: /etc/elasticsearch/elasticsearch.yml
+    owner: root
+    group: elasticsearch
+    mode: "0640"
+    content: |
+      cluster.name: wso2-analytics
+      path.data: /var/lib/elasticsearch
+      path.logs: /var/log/elasticsearch
+      network.host: 127.0.0.1
+      discovery.type: single-node
+      node.store.allow_mmap: false
+      xpack.security.enabled: true
+      xpack.security.autoconfiguration.enabled: false
+      xpack.security.http.ssl.enabled: false
+      xpack.security.transport.ssl.enabled: false
+  notify: Restart Elasticsearch
+
+- name: Set the single-node Elasticsearch heap
+  ansible.builtin.copy:
+    dest: /etc/elasticsearch/jvm.options.d/wso2.options
+    group: elasticsearch
+    mode: "0640"
+    content: |
+      -Xms1g
+      -Xmx1g
+  notify: Restart Elasticsearch
+
+- name: Check for the Elasticsearch bootstrap password entry
+  ansible.builtin.command: /usr/share/elasticsearch/bin/elasticsearch-keystore list
+  register: elastic_keystore
+  changed_when: false
+  check_mode: false
+
+- name: Check whether the Elastic admin account was initialized
+  ansible.builtin.stat:
+    path: /etc/elasticsearch/.wso2-admin-initialized
+  register: elk_admin_initialized
+
+- name: Seed the Elasticsearch bootstrap password before first startup
+  ansible.builtin.command:
+    argv: [/usr/share/elasticsearch/bin/elasticsearch-keystore, add, -x, bootstrap.password]
+    stdin: "{{ elk_admin_password }}"
+  when: not elk_admin_initialized.stat.exists and 'bootstrap.password' not in elastic_keystore.stdout_lines
+  no_log: true
+  changed_when: true
+
+- name: Apply Elasticsearch configuration before provisioning accounts
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable Elasticsearch
+  ansible.builtin.systemd:
+    name: elasticsearch
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Wait for authenticated Elasticsearch
+  ansible.builtin.uri:
+    url: http://127.0.0.1:9200
+    url_username: elastic
+    url_password: "{{ elk_admin_password }}"
+    force_basic_auth: true
+  register: elk_es
+  until: elk_es.status | default(0) == 200
+  retries: 36
+  delay: 5
+  when: not ansible_check_mode
+
+- name: Set up the Elasticsearch service accounts
+  ansible.builtin.import_tasks: accounts.yml
+  when: not ansible_check_mode
+
+- name: Prepare the managed Logstash TLS certificate
+  ansible.builtin.import_tasks: tls.yml
+
+- name: Create a private directory for Logstash native libraries
+  ansible.builtin.file:
+    path: /var/lib/logstash/tmp
+    state: directory
+    owner: logstash
+    group: logstash
+    mode: "0700"
+
+# JRuby extracts and loads native libraries at startup. A noexec /tmp
+# (common on hardened hosts and in the lab) prevents the JVM from loading them.
+- name: Use the Logstash data volume for JVM temporary files
+  ansible.builtin.lineinfile:
+    path: /etc/logstash/jvm.options
+    regexp: '^-Djava\.io\.tmpdir='
+    line: -Djava.io.tmpdir=/var/lib/logstash/tmp
+  notify: Restart Logstash
+
+- name: Configure the WSO2 Logstash pipeline
+  ansible.builtin.template:
+    src: logstash.conf.j2
+    dest: /etc/logstash/conf.d/wso2-apim.conf
+    owner: root
+    group: logstash
+    mode: "0640"
+  no_log: true
+  notify: Restart Logstash
+
+- name: Select the WSO2 pipeline on the dedicated Logstash node
+  ansible.builtin.copy:
+    dest: /etc/logstash/pipelines.yml
+    owner: root
+    group: logstash
+    mode: "0640"
+    content: |
+      - pipeline.id: wso2-apim
+        path.config: "/etc/logstash/conf.d/wso2-apim.conf"
+  notify: Restart Logstash
+
+- name: Configure Kibana for local access
+  ansible.builtin.template:
+    src: kibana.yml.j2
+    dest: /etc/kibana/kibana.yml
+    owner: root
+    group: kibana
+    mode: "0640"
+  no_log: true
+  notify: Restart Kibana
+
+- name: Apply the analytics service configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable Logstash and Kibana
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+  loop: [logstash, kibana]
+
+- name: Wait for Logstash and Kibana
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ item }}"
+    timeout: 180
+  loop: ["{{ elk_port }}", 5601]
+  when: not ansible_check_mode

@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+filebeat.inputs:
+  - type: filestream
+    id: wso2-apim-analytics
+    paths:
+      - {{ (apim_home ~ '/repository/logs/apim_metrics*.log') | to_json }}
+    include_lines: ['apimMetrics:']
+    fields_under_root: true
+    fields:
+      env: {{ apim_env | to_json }}
+output.logstash:
+  hosts: [{{ (elk_host ~ ':' ~ elk_port) | to_json }}]
+  ssl.enabled: {{ elk_tls | bool | lower }}
+{% if elk_tls | bool and elk_ca_src | length > 0 %}
+  ssl.certificate_authorities: ["/etc/filebeat/wso2-logstash-ca.pem"]
+{% endif %}

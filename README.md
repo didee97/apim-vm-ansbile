@@ -1,12 +1,13 @@
 # WSO2 API Manager 4.7.0 HA on 4 VMs – Ansible
 
-This playbook installs a highly available WSO2 API Manager 4.7.0 on 4 Ubuntu
-VMs, from your own PC, with one command. It sets up:
+This playbook installs WSO2 API Manager 4.7.0 from your own PC with one command.
+The default layout uses 4 Ubuntu VMs. You can instead use an existing AWS
+Application Load Balancer, an existing Amazon RDS database, or both. It sets up:
 
 - **2 APIM nodes** that share the load and keep throttling in sync
 - **Nginx** in front of them, with HTTPS
 - **A database** of your choice: PostgreSQL, MySQL or SQL Server
-- **Optional:** Fluent Bit, sending API analytics to your OpenSearch
+- **Optional:** API analytics in OpenSearch or ELK
 
 ```
            Users / apps:  https://am.example.com   https://api.example.com
@@ -28,6 +29,7 @@ VMs, from your own PC, with one command. It sets up:
 **Contents**
 
 - [How to run it (step by step)](#how-to-run-it-step-by-step)
+- [Deploy on AWS](#deploy-on-aws)
 - [Everyday tasks](#everyday-tasks)
 - [Troubleshooting](#troubleshooting)
 - [Test without VMs (local lab)](#test-without-vms-local-lab)
@@ -142,14 +144,14 @@ certificate…) is reported right away and asked again.
 
 | Step | What it asks | Example |
 |---|---|---|
-| 1. Your 4 VMs | IP of the database VM, Nginx VM, APIM node 1 and APIM node 2 | `10.0.0.10` … |
+| 1. Deployment layout | Nginx or AWS ALB; database VM or RDS; IPs of the Ubuntu VMs Ansible manages | `10.0.0.10` … |
 | 2. SSH login | SSH user; SSH key or password; does sudo ask for a password | `ubuntu`, key `~/.ssh/id_ed25519` |
 | 3. APIM package | **Open source** (each node downloads it from GitHub) or **licensed** (your WSO2 subscription zip). For licensed, give the zip file or the folder it is in, on your PC; it checks it is a WSO2 APIM 4.7.0 zip | `2`, `~/wso2/wso2am-4.7.0.zip` |
 | 4. Database | PostgreSQL, MySQL 8 or SQL Server 2022; password for the `wso2carbon` DB user (Enter = generate one). SQL Server also asks the edition, licence acceptance and `sa` password | `1` |
 | 5. Domain names | Control-plane domain (Publisher, DevPortal, Admin); gateway domain (API calls); the IP they point to, usually the Nginx VM | `am.example.com`, `api.example.com` |
 | 6. SSL certificate | Create a self-signed one, or use your own certificate + key files (it checks that they match and cover both domains) | `1` |
 | 7. WSO2 admin | Password for the `admin` user; environment name | `uat`, `prod` |
-| 8. Analytics | Install Fluent Bit and send API analytics to OpenSearch? If yes: OpenSearch IP, port, user and password | `y`, `10.0.0.50` |
+| 8. Analytics | Off, existing OpenSearch, existing ELK, or install ELK on a dedicated Ubuntu VM | `OpenSearch`, `10.0.0.50` |
 
 At the end you see all your answers:
 
@@ -174,6 +176,8 @@ This shows what would change, without changing anything on the VMs. On
 brand-new VMs it stops early with `DRY RUN STOPS HERE`, which is normal:
 APIM has to be installed before its configuration can be previewed. A dry
 run is most useful later, before you redeploy with changed settings.
+Dry runs skip provisioning the managed ELK stack and installing Filebeat for
+the first time.
 
 ### Step 5 – Deploy
 
@@ -255,6 +259,8 @@ Proceed*.
 
 ### Step 8 – (Optional) Analytics dashboards
 
+#### OpenSearch
+
 If you enabled Fluent Bit, API calls appear in OpenSearch as
 `apim_event_response-<date>` (successful calls) and `apim_event_faulty-<date>`
 (failed or throttled calls), tagged with `env: <your environment>`. Make a
@@ -267,6 +273,81 @@ curl -sk -u admin:'<password>' 'https://localhost:9200/_cat/indices/apim_event_*
 Then import WSO2's `opensearchAnalyticsDashboards.ndjson` in OpenSearch
 Dashboards (*Dashboards Management → Saved objects → Import*). Filter by
 `env:uat` or `env:prod` to see one environment.
+
+#### ELK (Elasticsearch, Logstash and Kibana)
+
+Choose **ELK** in step 8 of `./configure.sh`. WSO2 writes ELK analytics events
+to `repository/logs/apim_metrics.log`. Filebeat on both APIM nodes ships the
+events to Logstash, which writes the `apim_event_response` and
+`apim_event_faulty` indices for Kibana.
+
+- **Existing ELK:** Supply the Logstash **Beats** listener hostname and port
+  (usually 5044), TLS setting, and its CA certificate if it uses a private CA.
+  Configure the existing Logstash pipeline to parse the WSO2 events and write
+  those indices as shown in the [WSO2 ELK guide](https://apim.docs.choreolabs.com/en/latest/monitoring/api-analytics/on-prem/elk-installation-guide/).
+- **Install ELK:** Provide an SSH-accessible Ubuntu VM dedicated to analytics
+  (8 GB RAM recommended). Ansible installs Elastic Stack 8.x on it, sets up the
+  Logstash pipeline, and configures Filebeat to verify the Logstash TLS
+  certificate. Allow both APIM nodes to connect to the Beats port. Elasticsearch
+  and Kibana listen on loopback, so use an SSH tunnel for Kibana:
+
+  ```bash
+  ssh -N -L 5601:127.0.0.1:5601 <ssh-user>@<elk-vm>
+  ```
+
+  Open `http://localhost:5601` and sign in as `elastic` with the password saved
+  as `elk_admin_password` in `group_vars/all/20-secrets.yml`. This is a
+  single-node stack.
+
+In Kibana, import the WSO2 saved objects linked in the guide under **Installing
+Kibana**. Make a call to a published API and check for its event in the WSO2
+indices. `./deploy.sh --healthcheck` checks the Filebeat connection to Logstash
+and, for managed ELK, Elasticsearch and Kibana.
+
+---
+
+## Deploy on AWS
+
+The wizard asks about the load balancer and database hosting separately:
+
+| Choices | Ubuntu instances managed by Ansible |
+|---|---|
+| Nginx + database VM | 2 APIM, 1 Nginx, 1 database |
+| AWS ALB + database VM | 2 APIM, 1 database (for example, MySQL 8 on EC2) |
+| Nginx + RDS | 2 APIM, 1 Nginx |
+| AWS ALB + RDS | 2 APIM |
+
+Create the EC2 instances and any managed AWS services first. Run `./configure.sh`
+to choose the layout, then `./deploy.sh`.
+
+**For AWS ALB:** Add an HTTPS listener on port 443 with a certificate covering
+both domains. Route the control-plane hostname to an HTTPS target group on port
+9443 with stickiness, and the gateway hostname to an HTTPS target group on port
+8243. Register both APIM instances in both groups. For control-plane target health
+use `/services/Version` (HTTP 200); for gateway target health, use a path with a
+known response on both nodes. If probing `/` returns 404 on a fresh gateway,
+configure the matcher for that response and use a published API for an end-to-end
+check. Point both domains to the ALB in DNS. Ansible skips Nginx and local
+certificate generation. If the ALB uses a private CA, give the wizard its PEM
+certificate; keep the ALB certificate chain and node DNS configured before starting APIM.
+
+**For Amazon RDS:** Choose PostgreSQL or MySQL 8 and provide the writer endpoint,
+port, [AWS RDS CA bundle](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html),
+and a bootstrap login with permission to create the APIM user and databases.
+Keep the instance private and reachable from both APIM security groups. Ansible
+uses the first APIM node to initialize empty databases from the WSO2 SQL scripts.
+Both APIM nodes connect as the WSO2 database user over TLS with hostname
+verification. For an existing PostgreSQL APIM role, the playbook preserves its
+password; update it in PostgreSQL before changing the saved password. SQL Server
+is available in database-VM mode.
+
+The machine running Ansible needs SSH access to the EC2 instances it manages and
+DNS/HTTPS access to the two domains. Allow the ALB security group to reach both
+APIM nodes on 9443/8243, the APIM nodes to reach each other on 9611/9711/5672,
+and both nodes to reach the database on its selected port.
+
+Changing the database choice configures a different endpoint; it does not migrate
+data from the old database.
 
 ---
 
@@ -285,6 +366,7 @@ Dashboards (*Dashboards Management → Saved objects → Import*). Filter by
 | Re-apply APIM config (restarts the nodes one by one) | `./deploy.sh -- --tags apim_config` |
 | Start APIM nodes that were stopped | `./deploy.sh -- --tags apim_start` |
 | Re-apply only Fluent Bit | `./deploy.sh -- --tags fluent_bit` |
+| Re-apply ELK and Filebeat | `./deploy.sh -- --tags elk` |
 | Give APIM more memory | Set `apim_jvm_mem_opts: "-Xms4g -Xmx8g"` in `group_vars/all/00-defaults.yml`, then `./deploy.sh -- --tags apim_config` |
 | Encrypt the passwords file | `.venv/bin/ansible-vault encrypt group_vars/all/20-secrets.yml` (`deploy.sh` then asks for the vault password) |
 
@@ -394,6 +476,7 @@ test/lab/lab.sh destroy
 | `nginx` | lb | HTTPS for both domains, load-balancing to both nodes (sticky sessions for the portals) |
 | `apim_config` | apim | `deployment.toml` (database, domains, throttling sync, analytics, shared encryption key), trusts the Nginx certificate, systemd service, starts node 1 and then node 2 |
 | `fluent_bit` | apim | Optional: installs Fluent Bit, checks it can log in to OpenSearch, sends `apim_metrics.log` to OpenSearch |
+| `elk` | elk, apim | Optional: installs ELK on the selected VM or connects Filebeat to existing Logstash |
 
 ### SQL scripts
 

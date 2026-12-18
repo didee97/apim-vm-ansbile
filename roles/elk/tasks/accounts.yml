@@ -1,0 +1,80 @@
+---
+- name: Initialize the permanent Elastic admin password
+  when: not elk_admin_initialized.stat.exists
+  block:
+    - name: Set the password of the built-in Elastic admin
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9200/_security/user/elastic/_password
+        url_username: elastic
+        url_password: "{{ elk_admin_password }}"
+        force_basic_auth: true
+        method: PUT
+        body_format: json
+        body:
+          password: "{{ elk_admin_password }}"
+      no_log: true
+      changed_when: true
+
+    - name: Record that the bootstrap login has been replaced
+      ansible.builtin.file:
+        path: /etc/elasticsearch/.wso2-admin-initialized
+        state: touch
+        mode: "0600"
+
+- name: Manage the Logstash writer role and credentials
+  module_defaults:
+    ansible.builtin.uri:
+      url_username: elastic
+      url_password: "{{ elk_admin_password }}"
+      force_basic_auth: true
+      body_format: json
+      method: PUT
+  no_log: true
+  block:
+    - name: Check the Logstash writer password
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9200/_security/_authenticate
+        method: GET
+        body_format: raw
+        url_username: wso2_logstash
+        url_password: "{{ elk_writer_password }}"
+        status_code: [200, 401]
+      register: elk_writer_auth
+
+    - name: Create the role for writing WSO2 analytics indices
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9200/_security/role/wso2_analytics
+        body:
+          cluster: [monitor]
+          indices:
+            - names: [apim_event_response, apim_event_faulty]
+              privileges: [auto_configure, create_index, write]
+      when: elk_writer_auth.status == 401
+      changed_when: true
+
+    - name: Create the WSO2 Logstash writer
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9200/_security/user/wso2_logstash
+        body:
+          password: "{{ elk_writer_password }}"
+          roles: [wso2_analytics]
+      when: elk_writer_auth.status == 401
+      changed_when: true
+
+    - name: Check the Kibana system password
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9200/_security/_authenticate
+        method: GET
+        body_format: raw
+        url_username: kibana_system
+        url_password: "{{ elk_kibana_password }}"
+        status_code: [200, 401]
+      register: elk_kibana_auth
+
+    - name: Set the Kibana system password
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9200/_security/user/kibana_system/_password
+        body:
+          password: "{{ elk_kibana_password }}"
+      when: elk_kibana_auth.status == 401
+      changed_when: true

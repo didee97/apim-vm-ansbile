@@ -1,6 +1,10 @@
 {% macro jdbc_url(dbname) -%}
-{% if db_type == 'mysql' -%}
-jdbc:mysql://{{ db_host }}:{{ db.port }}/{{ dbname }}?autoReconnect=true&amp;allowPublicKeyRetrieval=true&amp;useSSL=false
+{% if db_mode == 'rds' and db_type == 'mysql' -%}
+jdbc:mysql://{{ db_host }}:{{ db_port }}/{{ dbname }}?sslMode=VERIFY_IDENTITY&amp;trustCertificateKeyStoreUrl=file:{{ rds_mysql_truststore }}&amp;trustCertificateKeyStorePassword=changeit
+{%- elif db_mode == 'rds' and db_type == 'postgres' -%}
+jdbc:postgresql://{{ db_host }}:{{ db_port }}/{{ dbname }}?sslmode=verify-full&amp;sslrootcert={{ rds_ca_dest }}
+{%- elif db_type == 'mysql' -%}
+jdbc:mysql://{{ db_host }}:{{ db_port }}/{{ dbname }}?autoReconnect=true&amp;allowPublicKeyRetrieval=true&amp;useSSL=false
 {%- elif db_type == 'postgres' -%}
 jdbc:postgresql://{{ db_host }}:{{ db.port }}/{{ dbname }}
 {%- else -%}
@@ -127,11 +131,10 @@ issuer = "org.wso2.is.key.manager.tokenpersistence.issuer.ExtendedJWTTokenIssuer
 #[apim.cache.tags]
 #expiry_time = "2m"
 
-# Writes one event per API call to repository/logs/apim_metrics.log,
-# which Fluent Bit ships to OpenSearch
+# The selected reporter writes API events to repository/logs/apim_metrics.log.
 [apim.analytics]
-enable = {{ fluent_bit_install | bool | lower }}
-type = "opensearch"
+enable = {{ (analytics_backend != 'off') | lower }}
+type = "{{ 'elk' if analytics_backend == 'elk' else 'opensearch' }}"
 
 [apim.ai]
 enable = false

@@ -209,13 +209,21 @@ def check_certificate(cert_path, key_path, domains):
 
 # ---------------------------------------------------------------- the steps
 def step_vms(a):
-    header(1, "Your 4 VMs", """
-The deployment uses 4 Ubuntu VMs. Give the IP address Ansible should SSH to.
-  • Database VM      – PostgreSQL, MySQL or SQL Server
-  • Load balancer VM – Nginx; users and apps connect here (HTTPS)
-  • APIM node 1 + 2  – WSO2 API Manager, both run everything and share the load""")
-    a["db_ip"] = ask("Database VM IP", a.get("db_ip", ""), "10.0.0.10", check_ip)
-    a["lb_ip"] = ask("Load balancer (Nginx) VM IP", a.get("lb_ip", ""), "10.0.0.11", check_ip)
+    header(1, "Deployment layout", """
+Choose where the load balancer and database run. Then enter the SSH addresses
+of the Ubuntu VMs (including EC2 instances) that Ansible will manage.""")
+    a["lb_mode"] = choose("Load balancer:", [
+        ("nginx", "Nginx on a VM (Ansible installs it)"),
+        ("aws_alb", "Existing AWS Application Load Balancer"),
+    ], a.get("lb_mode", "nginx"))
+    a["db_mode"] = choose("Database hosting:", [
+        ("vm", "Database on a VM (Ansible installs it)"),
+        ("rds", "Existing Amazon RDS instance"),
+    ], a.get("db_mode", "vm"))
+    if a["db_mode"] == "vm":
+        a["db_ip"] = ask("Database VM IP", a.get("db_ip", ""), "10.0.0.10", check_ip)
+    if a["lb_mode"] == "nginx":
+        a["lb_ip"] = ask("Load balancer (Nginx) VM IP", a.get("lb_ip", ""), "10.0.0.11", check_ip)
     a["node1_ip"] = ask("APIM node 1 IP", a.get("node1_ip", ""), "10.0.0.12", check_ip)
 
     def not_node1(v):
@@ -295,17 +303,32 @@ Which WSO2 API Manager {version} build should be installed on the APIM nodes?
 
 def step_database(a, s):
     header(4, "Database", """
-Which database should be installed on the database VM? The WSO2 tables are
-created from the SQL scripts that ship with APIM 4.7.0.""")
-    a["db_type"] = choose("Database:", [
+Choose the database engine. The WSO2 tables are created from the SQL scripts
+that ship with APIM.""")
+    choices = [
         ("postgres", "PostgreSQL"),
         ("mysql", "MySQL 8"),
-        ("mssql", "Microsoft SQL Server 2022 (needs Ubuntu 22.04 and 2 GB+ RAM on the DB VM)"),
-    ], a.get("db_type", "postgres"))
+    ]
+    if a["db_mode"] == "vm":
+        choices.append(("mssql", "Microsoft SQL Server 2022 (needs Ubuntu 22.04 and 2 GB+ RAM)"))
+    previous_engine = a.get("db_type", "postgres")
+    a["db_type"] = choose("Database:", choices, previous_engine)
     pw = secret("Password for the database user 'wso2carbon'", "db_password" in s,
                 generate=random_password)
     if pw is not None:
         s["db_password"] = pw
+    if a["db_mode"] == "rds":
+        a["rds_host"] = ask("RDS writer endpoint", a.get("rds_host", ""), "apim.example.us-east-1.rds.amazonaws.com", check_domain)
+        default_port = 5432 if a["db_type"] == "postgres" else 3306
+        current_port = a.get("rds_port", default_port) if previous_engine == a["db_type"] else default_port
+        a["rds_port"] = int(ask("RDS port", str(current_port), check=check_port))
+        a["rds_admin_user"] = ask("RDS bootstrap user", a.get("rds_admin_user", ""))
+        pw = secret("RDS bootstrap password", "rds_admin_password" in s)
+        if pw is not None:
+            s["rds_admin_password"] = pw
+        a["rds_ca_src"] = os.path.abspath(os.path.expanduser(ask(
+            "AWS RDS CA bundle (PEM file on this machine)", a.get("rds_ca_src", ""),
+            "~/certs/global-bundle.pem", check_path)))
     if a["db_type"] == "mssql":
         print()
         a["mssql_pid"] = choose("SQL Server edition:", [
@@ -342,14 +365,23 @@ Two names, both pointing to the load balancer:
     def other(v):
         return check_domain(v) or ("Use a different name than the control-plane domain." if v == a["cp_domain"] else None)
     a["gw_domain"] = ask("Gateway domain", a.get("gw_domain", ""), "api.example.com", other)
+    if a["lb_mode"] == "aws_alb":
+        print("  Point both names to the ALB in DNS before deploying.")
+        return
     print(f"\n  {DIM}Which IP do these names point to (DNS)? Normally the load balancer VM;")
     print(f"  use a virtual IP if you put another load balancer in front.{RESET}")
-    a["gateway_ip"] = ask("IP the domains point to", a.get("gateway_ip") or a["lb_ip"], "", check_ip)
+    a["gateway_ip"] = ask("IP the domains point to", a.get("gateway_ip") or a.get("lb_ip", ""), "", check_ip)
 
 
 def step_ssl(a):
     header(6, "SSL certificate", f"""
 HTTPS certificate for {a['cp_domain']} and {a['gw_domain']} on the load balancer.""")
+    if a["lb_mode"] == "aws_alb":
+        print("  The ALB already has a certificate. Supply a CA certificate only if WSO2 needs to trust a private CA.")
+        path = ask("Private CA certificate (optional; '-' clears it)", a.get("alb_ca_src", ""),
+                   allow_empty=True, check=lambda value: check_path(value) if value and value != "-" else None)
+        a["alb_ca_src"] = os.path.abspath(os.path.expanduser(path)) if path and path != "-" else ""
+        return
     a["ssl_mode"] = choose("Certificate:", [
         ("selfsigned", "Create a self-signed certificate (fine for testing; browsers show a warning)"),
         ("existing", "Use my own certificate files (from your CA or Let's Encrypt)"),
@@ -391,22 +423,66 @@ The environment name tags this deployment's analytics (e.g. uat, prod).""")
     a["apim_env"] = ask("Environment name", a.get("apim_env", "uat"), "", env_name).lower()
 
 
+def check_port(value):
+    return None if value.isascii() and value.isdecimal() and 1 <= int(value) <= 65535 else "Enter a port number from 1 to 65535."
+
+
 def step_analytics(a, s):
     header(8, "API analytics (optional)", """
-Fluent Bit can send every API call (success, errors, latency) from both APIM nodes
-to an OpenSearch server you already have, for the WSO2 analytics dashboards.""")
-    a["fluent_bit_install"] = yes_no("Install Fluent Bit and send analytics to OpenSearch?",
-                                     bool(a.get("fluent_bit_install", False)))
-    if not a["fluent_bit_install"]:
+Choose where analytics from both APIM nodes will go.""")
+    existing_backend = "opensearch" if a.get("fluent_bit_install") else "off"
+    a["analytics_backend"] = choose("Analytics backend:", [
+        ("off", "Off"),
+        ("opensearch", "OpenSearch"),
+        ("elk", "ELK"),
+    ], a.get("analytics_backend", existing_backend))
+    a["fluent_bit_install"] = a["analytics_backend"] == "opensearch"
+    if a["analytics_backend"] == "off":
         return
-
     def host(v):
         return None if not check_ip(v) or not check_domain(v) else "Give an IP address or a domain name."
 
-    def port(v):
-        return None if v.isdigit() and 1 <= int(v) <= 65535 else "Give a port number (OpenSearch uses 9200)."
+    if a["analytics_backend"] == "elk":
+        a["elk_mode"] = choose("ELK installation:", [
+            ("existing", "Connect to an existing Logstash Beats listener"),
+            ("vm", "Install single-node ELK on a dedicated Ubuntu VM"),
+        ], a.get("elk_mode", "existing"))
+        if a["elk_mode"] == "vm":
+            def elk_ip(value):
+                return check_ip(value) or ("Use a dedicated VM for ELK." if value in (
+                    a.get("node1_ip"), a.get("node2_ip"),
+                    a.get("db_ip") if a["db_mode"] == "vm" else None,
+                    a.get("lb_ip") if a["lb_mode"] == "nginx" else None,
+                ) else None)
+            a["elk_ip"] = ask("ELK VM SSH address", a.get("elk_ip", ""), "10.0.0.15", elk_ip)
+            a["elk_host"] = ask("Logstash address reachable from APIM", a.get("elk_host") or a["elk_ip"], check=host)
+            a["elk_tls"] = True
+            if "elk_admin_password" not in s:
+                s["elk_admin_password"] = secret("Password for the managed Elastic 'elastic' user", False,
+                                                  generate=lambda: random_password("Elastic-"),
+                                                  check=lambda value: None if len(value) >= 6 else "Use at least 6 characters.")
+            for name, prefix in (("kibana", "Kibana-"), ("writer", "Logstash-")):
+                key = f"elk_{name}_password"
+                if key not in s:
+                    s[key] = random_password(prefix)
+        else:
+            a["elk_host"] = ask("Existing Logstash host", a.get("elk_host", ""), "logs.example.com", host)
+            a["elk_tls"] = yes_no("Does the Beats listener use TLS?", bool(a.get("elk_tls", True)))
+            if a["elk_tls"]:
+                path = ask("Logstash CA file (optional for public CA; '-' clears it)",
+                           a.get("elk_ca_src", ""), allow_empty=True,
+                           check=lambda value: check_path(value) if value and value != "-" else None)
+                a["elk_ca_src"] = os.path.abspath(os.path.expanduser(path)) if path and path != "-" else ""
+        def beats_port(value):
+            problem = check_port(value)
+            if not problem and a["elk_mode"] == "vm" and (int(value) < 1024 or int(value) in {5601, 9200, 9300, 9600}):
+                return "Use a port above 1023 that does not conflict with Elasticsearch, Logstash or Kibana."
+            return problem
+        a["elk_port"] = int(ask("Logstash Beats port", str(a.get("elk_port", 5044)), check=beats_port))
+        return
+
     a["opensearch_host"] = ask("OpenSearch IP or domain", a.get("opensearch_host", ""), "10.0.0.50", host)
-    a["opensearch_port"] = int(ask("OpenSearch port", str(a.get("opensearch_port", 9200)), "", port))
+    a["opensearch_port"] = int(ask("OpenSearch port", str(a.get("opensearch_port", 9200)), "", check_port))
     a["opensearch_user"] = ask("OpenSearch user", a.get("opensearch_user", "admin"))
     pw = secret(f"OpenSearch password for '{a['opensearch_user']}'", "opensearch_password" in s, confirm=False)
     if pw is not None:
@@ -423,8 +499,8 @@ def review(a, s):
     db_names = {"postgres": "PostgreSQL", "mysql": "MySQL 8", "mssql": "SQL Server 2022"}
     print(f"\n{BOLD}━━━ Review ━━━{RESET}")
     rows = [
-        ("1", "Database VM", a["db_ip"]),
-        ("", "Load balancer VM", a["lb_ip"]),
+        ("1", "Database hosting", a["db_ip"] if a["db_mode"] == "vm" else f"RDS: {a['rds_host']}:{a['rds_port']}"),
+        ("", "Load balancer", a["lb_ip"] if a["lb_mode"] == "nginx" else "AWS ALB"),
         ("", "APIM nodes", f"{a['node1_ip']}, {a['node2_ip']}"),
         ("2", "SSH login", f"{a['ssh_user']} with " + (f"key {a['ssh_key']}" if a["ssh_key"] else "password (asked when deploying)")
          + (", sudo asks a password" if a["sudo_ask"] == "y" else "")),
@@ -434,12 +510,15 @@ def review(a, s):
          + f", wso2carbon password {pw('db_password')}"),
         ("5", "Control plane", f"https://{a['cp_domain']}/publisher, /devportal, /admin"),
         ("", "Gateway", f"https://{a['gw_domain']}"),
-        ("", "Domains point to", a["gateway_ip"]),
-        ("6", "SSL", "self-signed" if a["ssl_mode"] == "selfsigned" else f"{a['ssl_cert_src']} + {a['ssl_key_src']}"),
+        ("", "Domains point to", a["gateway_ip"] if a["lb_mode"] == "nginx" else "AWS ALB via DNS"),
+        ("6", "TLS", (a.get("alb_ca_src") or "Managed by the ALB") if a["lb_mode"] == "aws_alb"
+         else "self-signed" if a["ssl_mode"] == "selfsigned" else f"{a['ssl_cert_src']} + {a['ssl_key_src']}"),
         ("7", "WSO2 admin", f"admin, password {pw('apim_admin_password')}"),
         ("", "Environment", a["apim_env"]),
         ("8", "Analytics", (f"Fluent Bit → https://{a['opensearch_host']}:{a['opensearch_port']} as {a['opensearch_user']}, "
-                            f"password {pw('opensearch_password')}") if a["fluent_bit_install"] else "off"),
+                             f"password {pw('opensearch_password')}") if a["fluent_bit_install"] else
+         f"Filebeat → {a['elk_host']}:{a['elk_port']} ({'existing ELK' if a['elk_mode'] == 'existing' else 'install ELK on ' + a['elk_ip']})"
+         if a["analytics_backend"] == "elk" else "off"),
     ]
     for step, label, value in rows:
         print(f"  {DIM}{step:>1}{RESET} {label:<17} {value}")
@@ -461,7 +540,8 @@ def main():
     hosts, inv_vars = load_inventory()
 
     a = {k: v for k, v in config.items()}
-    for key, group, i in (("db_ip", "db", 0), ("lb_ip", "lb", 0), ("node1_ip", "apim", 0), ("node2_ip", "apim", 1)):
+    for key, group, i in (("db_ip", "db", 0), ("lb_ip", "lb", 0), ("elk_ip", "elk", 0),
+                          ("node1_ip", "apim", 0), ("node2_ip", "apim", 1)):
         if len(hosts.get(group, [])) > i:
             a[key] = hosts[group][i]
     if "ansible_user" in inv_vars:
@@ -489,7 +569,13 @@ def main():
             return 1
         if choice in ("y", "yes"):
             break
-        steps[int(choice)]()
+        step = int(choice)
+        steps[step]()
+        if step == 1:
+            for dependent in (4, 5, 6, 8):
+                steps[dependent]()
+        elif step == 5:
+            steps[6]()
 
     a.pop("login_method", None)
     a.setdefault("apim_distribution", "opensource")

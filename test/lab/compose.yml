@@ -23,8 +23,8 @@ services:
     hostname: lab-lb
     ports:
       - "127.0.0.1:2211:22"
-      - "127.0.0.1:443:443"      # https://am.apim.localhost from this machine
-      - "127.0.0.1:80:80"
+      - "127.0.0.1:${LAB_HTTPS_PORT:-443}:443"
+      - "127.0.0.1:${LAB_HTTP_PORT:-80}:80"
     networks: { lab: { ipv4_address: 172.30.0.11 } }
   apim1:
     <<: *vm

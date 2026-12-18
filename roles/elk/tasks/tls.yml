@@ -1,0 +1,46 @@
+---
+- name: Generate a local Logstash TLS identity
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  block:
+    - name: Create the controller TLS directory
+      ansible.builtin.file:
+        path: "{{ elk_local_tls_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Generate the Logstash key in PKCS#8 format
+      community.crypto.openssl_privatekey:
+        path: "{{ elk_local_tls_dir }}/logstash.key"
+        format: pkcs8
+        mode: "0600"
+
+    - name: Build a CSR matching the Logstash endpoint
+      community.crypto.openssl_csr_pipe:
+        privatekey_path: "{{ elk_local_tls_dir }}/logstash.key"
+        common_name: "{{ elk_host }}"
+        subject_alt_name: ["{{ 'IP:' if elk_host is match('^[0-9.]+$') else 'DNS:' }}{{ elk_host }}"]
+        basic_constraints: ["CA:TRUE"]
+        basic_constraints_critical: true
+      register: elk_csr
+      changed_when: false
+
+    - name: Create a trusted self-signed Logstash certificate
+      community.crypto.x509_certificate:
+        path: "{{ elk_local_tls_dir }}/logstash.crt"
+        privatekey_path: "{{ elk_local_tls_dir }}/logstash.key"
+        csr_content: "{{ elk_csr.csr }}"
+        provider: selfsigned
+        selfsigned_not_after: "+{{ ssl_selfsigned_days }}d"
+        mode: "0644"
+
+- name: Install the Logstash server certificate and key
+  ansible.builtin.copy:
+    src: "{{ elk_local_tls_dir }}/logstash.{{ item }}"
+    dest: "/etc/logstash/wso2-logstash.{{ item }}"
+    owner: root
+    group: logstash
+    mode: "0640"
+  loop: [crt, key]
+  notify: Restart Logstash

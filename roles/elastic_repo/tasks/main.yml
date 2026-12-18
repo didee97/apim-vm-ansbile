@@ -1,0 +1,25 @@
+---
+- name: Create the Elastic apt keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Download the Elastic signing key
+  ansible.builtin.get_url:
+    url: https://artifacts.elastic.co/GPG-KEY-elasticsearch
+    dest: /etc/apt/keyrings/elastic.asc
+    mode: "0644"
+  register: elastic_signing_key
+  until: elastic_signing_key is succeeded
+  retries: 3
+  delay: 10
+
+- name: Add the Elastic package repository
+  ansible.builtin.deb822_repository:
+    name: elastic
+    types: deb
+    uris: "https://artifacts.elastic.co/packages/{{ elastic_major_version }}.x/apt"
+    suites: stable
+    components: main
+    signed_by: /etc/apt/keyrings/elastic.asc

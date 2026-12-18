@@ -1,0 +1,103 @@
+---
+- name: Create RDS PostgreSQL role and databases
+  module_defaults:
+    community.postgresql.postgresql_user:
+      login_db: postgres
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_user: "{{ rds_admin_user }}"
+      login_password: "{{ rds_admin_password }}"
+      ssl_mode: verify-full
+      ca_cert: "{{ rds_ca_dest }}"
+    community.postgresql.postgresql_membership:
+      login_db: postgres
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_user: "{{ rds_admin_user }}"
+      login_password: "{{ rds_admin_password }}"
+      ssl_mode: verify-full
+      ca_cert: "{{ rds_ca_dest }}"
+    community.postgresql.postgresql_query:
+      login_db: postgres
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_user: "{{ rds_admin_user }}"
+      login_password: "{{ rds_admin_password }}"
+      ssl_mode: verify-full
+      ca_cert: "{{ rds_ca_dest }}"
+    community.postgresql.postgresql_db:
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_user: "{{ rds_admin_user }}"
+      login_password: "{{ rds_admin_password }}"
+      ssl_mode: verify-full
+      ca_cert: "{{ rds_ca_dest }}"
+  no_log: true
+  block:
+    - name: Create the APIM database role
+      community.postgresql.postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+        # RDS restricts password hash reads for non-superusers.
+        no_password_changes: true
+
+    - name: Read the PostgreSQL version for role membership options
+      community.postgresql.postgresql_query:
+        query: "SELECT current_setting('server_version_num')::integer AS version"
+      register: rds_pg_version
+
+    - name: Allow the bootstrap role to assign database ownership
+      community.postgresql.postgresql_membership:
+        memberships:
+          - groups: ["{{ db_user }}"]
+            target_roles: ["{{ rds_admin_user }}"]
+            set_option: "{{ true if rds_pg_version.query_result[0].version >= 160000 else omit }}"
+        state: present
+
+    - name: Create RDS PostgreSQL databases owned by APIM
+      community.postgresql.postgresql_db:
+        name: "{{ item.name }}"
+        owner: "{{ db_user }}"
+        encoding: UTF-8
+        template: template0
+      loop: "{{ rds_databases }}"
+
+- name: Inspect schemas and import the WSO2 scripts into empty databases
+  environment:
+    PGHOST: "{{ db_host }}"
+    PGPORT: "{{ db_port | string }}"
+    PGUSER: "{{ db_user }}"
+    PGPASSWORD: "{{ db_password }}"
+    PGSSLMODE: verify-full
+    PGSSLROOTCERT: "{{ rds_ca_dest }}"
+  block:
+    - name: Count existing RDS PostgreSQL tables
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAt
+          - -d
+          - "{{ item.name }}"
+          - -c
+          - "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"
+      loop: "{{ rds_databases }}"
+      register: rds_table_count
+      changed_when: false
+
+    - name: Import WSO2 PostgreSQL scripts as the APIM database role
+      ansible.builtin.command:
+        argv:
+          - psql
+          - --no-psqlrc
+          - -v
+          - ON_ERROR_STOP=1
+          - --single-transaction
+          - -d
+          - "{{ item.item.name }}"
+          - -f
+          - "{{ apim_home }}/dbscripts/{{ item.item.script }}"
+      loop: "{{ rds_table_count.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.stdout | trim == '0'
+      changed_when: true

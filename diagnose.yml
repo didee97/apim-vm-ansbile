@@ -45,6 +45,11 @@
         journalctl -u wso2-apim --no-pager -n 20 2>/dev/null | cut -c1-300
         echo "--- JVM settings in use"
         systemctl show wso2-apim -p Environment
+        {% if analytics_backend == 'elk' %}
+        echo "--- WSO2 Filebeat"
+        systemctl show wso2-filebeat -p ActiveState -p SubState -p NRestarts
+        journalctl -u wso2-filebeat --no-pager -n 10 2>/dev/null | cut -c1-250
+        {% endif %}
         echo "--- Java"
         {{ java_home }}/bin/java -version 2>&1 | head -1
       args:
@@ -87,3 +92,23 @@
     - name: Database / load balancer diagnostics
       ansible.builtin.debug:
         msg: "{{ diag.stdout_lines }}"
+
+- name: Diagnose managed ELK
+  hosts: elk
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Read Elastic service status
+      ansible.builtin.command:
+        argv: [systemctl, show, "{{ item }}", -p, ActiveState, -p, SubState]
+      loop: [elasticsearch, logstash, kibana]
+      register: elk_diag
+      changed_when: false
+      failed_when: false
+
+    - name: Show Elastic service status
+      ansible.builtin.debug:
+        msg: "{{ item.item }}: {{ item.stdout_lines | join(', ') }}"
+      loop: "{{ elk_diag.results }}"
+      loop_control:
+        label: "{{ item.item }}"

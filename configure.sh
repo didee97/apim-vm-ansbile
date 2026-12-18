@@ -23,7 +23,7 @@ echo
 echo "Saving..."
 if ansible-playbook configure.yml -e "@$tmp/answers.json" > "$tmp/save.log" 2>&1; then
   echo "Saved:"
-  echo "  inventory/hosts.ini            (the 4 VMs)"
+  echo "  inventory/hosts.ini            (managed VMs)"
   echo "  group_vars/all/10-config.yml   (settings)"
   echo "  group_vars/all/20-secrets.yml  (passwords, only readable by you)"
   echo
